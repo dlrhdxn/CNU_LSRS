@@ -28,7 +28,6 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
@@ -99,28 +98,33 @@ public class AdminService {
 		if (startAt == null || endAt == null || !startAt.isBefore(endAt)) {
 			throw BusinessException.badRequest("INVALID_STATISTICS_RANGE", "통계 시작 시각은 종료 시각보다 앞서야 합니다.");
 		}
+		if (!isThirtyMinuteAligned(startAt) || !isThirtyMinuteAligned(endAt)) {
+			throw BusinessException.badRequest("INVALID_STATISTICS_INTERVAL",
+					"통계 시작 및 종료 시각은 30분 단위여야 합니다.");
+		}
 
 		List<Seat> operableSeats = seatRepository.findAll().stream().filter(Seat::isAvailable).toList();
-		List<Reservation> reservations = reservationRepository
+		List<Reservation> checkedInReservations = reservationRepository
 				.findAllByStartAtLessThanAndEndAtGreaterThanAndCheckedInAtIsNotNull(endAt, startAt);
+		List<Reservation> overlappingReservations = reservationRepository
+				.findAllByStartAtLessThanAndEndAtGreaterThan(endAt, startAt);
 		List<StatisticsPoint> points = new ArrayList<>();
 		long totalOccupiedSeatMinutes = 0;
 		long totalCapacitySeatMinutes = 0;
-		LocalDateTime bucketStart = startAt.truncatedTo(ChronoUnit.HOURS);
+		LocalDateTime bucketStart = startAt;
 		while (bucketStart.isBefore(endAt)) {
 			LocalDateTime currentBucketStart = bucketStart;
-			LocalDateTime intervalStart = currentBucketStart.isBefore(startAt) ? startAt : currentBucketStart;
-			LocalDateTime nextBucket = currentBucketStart.plusHours(1);
+			LocalDateTime nextBucket = currentBucketStart.plusMinutes(30);
 			LocalDateTime intervalEnd = nextBucket.isAfter(endAt) ? endAt : nextBucket;
-			long bucketMinutes = Duration.between(intervalStart, intervalEnd).toMinutes();
-			List<Reservation> bucketReservations = reservations.stream()
+			long bucketMinutes = Duration.between(currentBucketStart, intervalEnd).toMinutes();
+			List<Reservation> bucketReservations = checkedInReservations.stream()
 					.filter(reservation -> reservation.getCheckedInAt().isBefore(intervalEnd)
-							&& intervalStart.isBefore(reservation.getEndAt()))
+							&& currentBucketStart.isBefore(reservation.getEndAt()))
 					.toList();
 
 			long occupiedSeatMinutes = bucketReservations.stream()
 					.mapToLong(reservation -> overlapMinutes(
-							reservation, intervalStart, intervalEnd,
+							reservation, currentBucketStart, intervalEnd,
 							reservation.getCheckedInAt().isAfter(reservation.getStartAt())
 									? reservation.getCheckedInAt() : reservation.getStartAt()))
 					.sum();
@@ -129,10 +133,27 @@ public class AdminService {
 					.map(reservation -> reservation.getUser().getId())
 					.distinct()
 					.count();
+			long reservationCount = overlappingReservations.stream()
+					.filter(reservation -> reservation.getStatus() != ReservationStatus.CANCELLED
+							&& reservation.getStatus() != ReservationStatus.AUTO_CANCELLED)
+					.filter(reservation -> reservation.getStartAt().isBefore(intervalEnd)
+							&& currentBucketStart.isBefore(reservation.getEndAt()))
+					.map(Reservation::getId)
+					.distinct()
+					.count();
+			long cumulativeReservationCount = overlappingReservations.stream()
+					.filter(reservation -> reservation.getStatus() != ReservationStatus.CANCELLED
+							&& reservation.getStatus() != ReservationStatus.AUTO_CANCELLED)
+					.filter(reservation -> !reservation.getCreatedAt().isAfter(intervalEnd)
+							&& !reservation.getStartAt().isAfter(intervalEnd))
+					.map(Reservation::getId)
+					.distinct()
+					.count();
 			totalOccupiedSeatMinutes += occupiedSeatMinutes;
 			totalCapacitySeatMinutes += capacitySeatMinutes;
 			points.add(new StatisticsPoint(currentBucketStart, (int) userCount,
-					percentage(occupiedSeatMinutes, capacitySeatMinutes)));
+					percentage(occupiedSeatMinutes, capacitySeatMinutes),
+					(int) reservationCount, (int) cumulativeReservationCount));
 			bucketStart = nextBucket;
 		}
 		return new StatisticsResponse(startAt, endAt, points,
@@ -258,9 +279,12 @@ public class AdminService {
 		return new UserRoleResponse(user.getId(), user.getStudentNo(), user.getRole());
 	}
 
-	private static long overlapMinutes(Reservation reservation, LocalDateTime startAt, LocalDateTime endAt) {
-		return overlapMinutes(reservation, startAt, endAt, reservation.getStartAt());
+	private static boolean isThirtyMinuteAligned(LocalDateTime dateTime) {
+		return dateTime.getMinute() % 30 == 0
+				&& dateTime.getSecond() == 0
+				&& dateTime.getNano() == 0;
 	}
+
 
 	private static long overlapMinutes(Reservation reservation, LocalDateTime startAt, LocalDateTime endAt,
 									   LocalDateTime usageStart) {
@@ -310,7 +334,8 @@ public class AdminService {
 									 List<StatisticsPoint> points, BigDecimal averageUtilizationRate) {
 	}
 
-	public record StatisticsPoint(LocalDateTime bucketStart, int userCount, BigDecimal utilizationRate) {
+	public record StatisticsPoint(LocalDateTime bucketStart, int userCount, BigDecimal utilizationRate,
+								  int reservationCount, int cumulativeReservationCount) {
 	}
 
 	public record ReservationHistory(Long reservationId, Long userId, String studentNo, String seatCode,

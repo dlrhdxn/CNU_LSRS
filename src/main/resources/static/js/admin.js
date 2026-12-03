@@ -201,17 +201,37 @@ document.addEventListener('DOMContentLoaded', () => {
         request(async () => {
             const startAt = document.getElementById('statistics-start').value;
             const endAt = document.getElementById('statistics-end').value;
+            if (!startAt || !endAt) {
+                throw new Error('통계 조회 시각을 입력해 주세요.');
+            }
+            const minuteIsThirtyMinuteAligned = (value) => {
+                const time = value.split('T')[1] || '';
+                const minute = Number(time.split(':')[1]);
+                return Number.isFinite(minute) && minute % 30 === 0;
+            };
+            if (!minuteIsThirtyMinuteAligned(startAt) || !minuteIsThirtyMinuteAligned(endAt)) {
+                throw new Error('통계 시작 및 종료 시각은 30분 단위여야 합니다.');
+            }
             const query = new URLSearchParams({ startAt, endAt });
             const statistics = await api(`/api/admin/statistics?${query}`);
             document.getElementById('statistics-average').textContent =
                 `전체 평균 가동률: ${statistics.averageUtilizationRate}%`;
-            document.getElementById('statistics-results').innerHTML = statistics.points.length
-                ? statistics.points.map((point) => `<tr>
-                    <td>${escapeHtml(formatDateTime(point.bucketStart))}</td>
-                    <td>${point.userCount}명</td>
-                    <td>${point.utilizationRate}%</td>
-                </tr>`).join('')
-                : '<tr><td colspan="3">해당 기간의 이용 데이터가 없습니다.</td></tr>';
+            const cumulativeReservations = statistics.points.length
+                ? statistics.points.at(-1).cumulativeReservationCount
+                : 0;
+            document.getElementById('statistics-cumulative-reservations').textContent =
+                `누적 예약수: ${cumulativeReservations}건`;
+            drawStatisticsChart(statistics);
+        });
+    });
+
+    document.getElementById('statistics-excel').addEventListener('click', () => {
+        request(async () => {
+            const startAt = document.getElementById('statistics-start').value;
+            const endAt = document.getElementById('statistics-end').value;
+            if (!startAt || !endAt) throw new Error('통계 조회 시각을 입력해 주세요.');
+            const query = new URLSearchParams({ startAt, endAt });
+            window.location.assign(`/api/admin/statistics/excel?${query}`);
         });
     });
 
@@ -244,10 +264,116 @@ document.addEventListener('DOMContentLoaded', () => {
     const now = new Date();
     const yesterday = new Date(now.getTime() - 24 * 60 * 60 * 1000);
     const toLocalInput = (date) => {
-        const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+        const aligned = new Date(date);
+        aligned.setSeconds(0, 0);
+        aligned.setMinutes(aligned.getMinutes() < 30 ? 0 : 30);
+        const local = new Date(aligned.getTime() - aligned.getTimezoneOffset() * 60_000);
         return local.toISOString().slice(0, 16);
     };
     document.getElementById('statistics-end').value = toLocalInput(now);
     document.getElementById('statistics-start').value = toLocalInput(yesterday);
     window.setInterval(() => request(loadDashboard), 10_000);
+
+    let statisticsChartState = null;
+
+    function drawStatisticsChart(statistics) {
+        const canvas = document.getElementById('statistics-chart');
+        if (!canvas) return;
+        const rect = canvas.getBoundingClientRect();
+        const dpr = window.devicePixelRatio || 1;
+        canvas.width = Math.max(320, rect.width) * dpr;
+        canvas.height = 320 * dpr;
+        const ctx = canvas.getContext('2d');
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+        const width = canvas.width / dpr;
+        const height = canvas.height / dpr;
+        const margin = { left: 56, right: 56, top: 20, bottom: 48 };
+        const plotWidth = width - margin.left - margin.right;
+        const plotHeight = height - margin.top - margin.bottom;
+        const fullStart = new Date(statistics.startAt).getTime();
+        const fullEnd = new Date(statistics.endAt).getTime();
+        const state = statisticsChartState && statisticsChartState.statistics === statistics
+            ? statisticsChartState
+            : { statistics, visibleStart: fullStart, visibleEnd: fullEnd };
+        statisticsChartState = state;
+
+        const points = statistics.points;
+        const x = (timestamp) => margin.left + ((timestamp - state.visibleStart)
+            / (state.visibleEnd - state.visibleStart)) * plotWidth;
+        const yUtil = (value) => margin.top + (1 - value / 100) * plotHeight;
+
+        ctx.clearRect(0, 0, width, height);
+        ctx.font = '12px sans-serif';
+        ctx.textAlign = 'right';
+        ctx.strokeStyle = '#d9dde3';
+        ctx.fillStyle = '#4b5563';
+
+        for (let i = 0; i <= 5; i++) {
+            const utilization = i * 20;
+            const y = yUtil(utilization);
+            ctx.beginPath();
+            ctx.moveTo(margin.left, y);
+            ctx.lineTo(width - margin.right, y);
+            ctx.stroke();
+            ctx.fillText(`${utilization}%`, margin.left - 8, y + 4);
+        }
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#4b5563';
+        ctx.fillText('가동률(%)', margin.left, 12);
+
+        const visiblePoints = points.filter((point) => {
+            const timestamp = new Date(point.bucketStart).getTime();
+            return timestamp >= state.visibleStart && timestamp <= state.visibleEnd;
+        });
+
+        ctx.beginPath();
+        ctx.strokeStyle = '#2563eb';
+        ctx.lineWidth = 2.5;
+        visiblePoints.forEach((point, index) => {
+            const px = x(new Date(point.bucketStart).getTime());
+            const py = yUtil(point.utilizationRate);
+            if (index === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+        });
+        ctx.stroke();
+
+        visiblePoints.forEach((point) => {
+            const px = x(new Date(point.bucketStart).getTime());
+            ctx.beginPath();
+            ctx.fillStyle = '#2563eb';
+            ctx.arc(px, yUtil(point.utilizationRate), 3, 0, Math.PI * 2);
+            ctx.fill();
+        });
+
+        ctx.textAlign = 'center';
+        ctx.fillStyle = '#4b5563';
+        const labelCount = Math.min(8, visiblePoints.length);
+        for (let i = 0; i < labelCount; i++) {
+            const index = labelCount === 1 ? 0 : Math.round(i * (visiblePoints.length - 1) / (labelCount - 1));
+            const point = visiblePoints[index];
+            if (!point) continue;
+            ctx.fillText(formatDateTime(point.bucketStart).replace(/년 |월 |일 /g, ' ').replace(/ 오전| 오후/g, ''),
+                x(new Date(point.bucketStart).getTime()), height - 20);
+        }
+        ctx.fillText('시간', width / 2, height - 4);
+
+        canvas.onwheel = (event) => {
+            event.preventDefault();
+            const rect = canvas.getBoundingClientRect();
+            const ratio = (event.clientX - rect.left - margin.left) / plotWidth;
+            const anchor = state.visibleStart + Math.max(0, Math.min(1, ratio)) * (state.visibleEnd - state.visibleStart);
+            const currentRange = state.visibleEnd - state.visibleStart;
+            const scale = event.deltaY < 0 ? 0.75 : 1.333333;
+            let nextRange = currentRange * scale;
+            nextRange = Math.max(30 * 60 * 1000, Math.min(fullEnd - fullStart, nextRange));
+            let nextStart = anchor - (anchor - state.visibleStart) * (nextRange / currentRange);
+            if (nextStart < fullStart) nextStart = fullStart;
+            if (nextStart + nextRange > fullEnd) nextStart = fullEnd - nextRange;
+            state.visibleStart = nextStart;
+            state.visibleEnd = nextStart + nextRange;
+            drawStatisticsChart(statistics);
+        };
+    }
+
 });

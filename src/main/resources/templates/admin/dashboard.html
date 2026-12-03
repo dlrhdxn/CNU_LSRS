@@ -39,17 +39,17 @@
         <h2 id="statistics-title">이용 통계</h2>
         <form id="statistics-form">
             <label for="statistics-start">시작 시각</label>
-            <input id="statistics-start" name="startAt" type="datetime-local" required>
+            <input id="statistics-start" name="startAt" type="datetime-local" step="1800" required>
             <label for="statistics-end">종료 시각</label>
-            <input id="statistics-end" name="endAt" type="datetime-local" required>
+            <input id="statistics-end" name="endAt" type="datetime-local" step="1800" required>
             <button class="button" type="submit">통계 조회</button>
+            <button class="button secondary" id="statistics-excel" type="button">Excel 다운로드</button>
         </form>
         <p id="statistics-average"></p>
-        <div class="table-wrap">
-            <table>
-                <thead><tr><th>시간대</th><th>사용 인원</th><th>가동률</th></tr></thead>
-                <tbody id="statistics-results"></tbody>
-            </table>
+        <p id="statistics-cumulative-reservations"></p>
+        <p class="chart-help">마우스 휠로 시간 축을 확대/축소할 수 있습니다. 최소 간격은 30분입니다.</p>
+        <div id="statistics-chart-wrap" class="statistics-chart-wrap">
+            <canvas id="statistics-chart" height="320" aria-label="30분 단위 가동률 그래프"></canvas>
         </div>
     </section>
 
