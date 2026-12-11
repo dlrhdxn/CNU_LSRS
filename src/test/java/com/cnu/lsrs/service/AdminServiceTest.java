@@ -114,6 +114,10 @@ class AdminServiceTest {
 				.containsExactly(new java.math.BigDecimal("0.0"), new java.math.BigDecimal("100.0"),
 						new java.math.BigDecimal("100.0"), new java.math.BigDecimal("0.0"));
 		assertThat(statistics.averageUtilizationRate()).isEqualByComparingTo("50.0");
+		assertThat(statistics.points()).extracting(AdminService.StatisticsPoint::reservationCount)
+				.containsExactly(0, 1, 1, 0);
+		assertThat(statistics.points()).extracting(AdminService.StatisticsPoint::cumulativeReservationCount)
+				.containsOnly(1);
 	}
 
 	@Test

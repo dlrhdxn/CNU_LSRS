@@ -32,6 +32,9 @@ import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -104,57 +107,54 @@ public class AdminService {
 		}
 
 		List<Seat> operableSeats = seatRepository.findAll().stream().filter(Seat::isAvailable).toList();
-		List<Reservation> checkedInReservations = reservationRepository
-				.findAllByStartAtLessThanAndEndAtGreaterThanAndCheckedInAtIsNotNull(endAt, startAt);
-		List<Reservation> overlappingReservations = reservationRepository
+		List<Reservation> reservations = reservationRepository
 				.findAllByStartAtLessThanAndEndAtGreaterThan(endAt, startAt);
+
+		Map<LocalDateTime, StatisticsBucket> buckets = new LinkedHashMap<>();
+		LocalDateTime bucketStart = startAt;
+		while (bucketStart.isBefore(endAt)) {
+			buckets.put(bucketStart, new StatisticsBucket());
+			bucketStart = bucketStart.plusMinutes(30);
+		}
+
+		for (Reservation reservation : reservations) {
+			for (Map.Entry<LocalDateTime, StatisticsBucket> entry : buckets.entrySet()) {
+				LocalDateTime intervalStart = entry.getKey();
+				LocalDateTime intervalEnd = intervalStart.plusMinutes(30).isAfter(endAt)
+						? endAt : intervalStart.plusMinutes(30);
+				if (reservation.getStartAt().isBefore(intervalEnd)
+						&& intervalStart.isBefore(reservation.getEndAt())) {
+					StatisticsBucket bucket = entry.getValue();
+					bucket.reservationCount++;
+
+					if (reservation.getCheckedInAt() != null) {
+						LocalDateTime usageStart = reservation.getCheckedInAt().isAfter(reservation.getStartAt())
+								? reservation.getCheckedInAt() : reservation.getStartAt();
+						bucket.occupiedSeatMinutes += overlapMinutes(
+								reservation, intervalStart, intervalEnd, usageStart);
+						bucket.checkedInUserIds.add(reservation.getUser().getId());
+					}
+				}
+			}
+		}
+
 		List<StatisticsPoint> points = new ArrayList<>();
 		long totalOccupiedSeatMinutes = 0;
 		long totalCapacitySeatMinutes = 0;
-		LocalDateTime bucketStart = startAt;
-		while (bucketStart.isBefore(endAt)) {
-			LocalDateTime currentBucketStart = bucketStart;
+		long cumulativeReservationCount = reservations.size();
+		for (Map.Entry<LocalDateTime, StatisticsBucket> entry : buckets.entrySet()) {
+			LocalDateTime currentBucketStart = entry.getKey();
 			LocalDateTime nextBucket = currentBucketStart.plusMinutes(30);
 			LocalDateTime intervalEnd = nextBucket.isAfter(endAt) ? endAt : nextBucket;
 			long bucketMinutes = Duration.between(currentBucketStart, intervalEnd).toMinutes();
-			List<Reservation> bucketReservations = checkedInReservations.stream()
-					.filter(reservation -> reservation.getCheckedInAt().isBefore(intervalEnd)
-							&& currentBucketStart.isBefore(reservation.getEndAt()))
-					.toList();
-
-			long occupiedSeatMinutes = bucketReservations.stream()
-					.mapToLong(reservation -> overlapMinutes(
-							reservation, currentBucketStart, intervalEnd,
-							reservation.getCheckedInAt().isAfter(reservation.getStartAt())
-									? reservation.getCheckedInAt() : reservation.getStartAt()))
-					.sum();
+			StatisticsBucket bucket = entry.getValue();
 			long capacitySeatMinutes = (long) operableSeats.size() * bucketMinutes;
-			long userCount = bucketReservations.stream()
-					.map(reservation -> reservation.getUser().getId())
-					.distinct()
-					.count();
-			long reservationCount = overlappingReservations.stream()
-					.filter(reservation -> reservation.getStatus() != ReservationStatus.CANCELLED
-							&& reservation.getStatus() != ReservationStatus.AUTO_CANCELLED)
-					.filter(reservation -> reservation.getStartAt().isBefore(intervalEnd)
-							&& currentBucketStart.isBefore(reservation.getEndAt()))
-					.map(Reservation::getId)
-					.distinct()
-					.count();
-			long cumulativeReservationCount = overlappingReservations.stream()
-					.filter(reservation -> reservation.getStatus() != ReservationStatus.CANCELLED
-							&& reservation.getStatus() != ReservationStatus.AUTO_CANCELLED)
-					.filter(reservation -> !reservation.getCreatedAt().isAfter(intervalEnd)
-							&& !reservation.getStartAt().isAfter(intervalEnd))
-					.map(Reservation::getId)
-					.distinct()
-					.count();
-			totalOccupiedSeatMinutes += occupiedSeatMinutes;
+
+			totalOccupiedSeatMinutes += bucket.occupiedSeatMinutes;
 			totalCapacitySeatMinutes += capacitySeatMinutes;
-			points.add(new StatisticsPoint(currentBucketStart, (int) userCount,
-					percentage(occupiedSeatMinutes, capacitySeatMinutes),
-					(int) reservationCount, (int) cumulativeReservationCount));
-			bucketStart = nextBucket;
+			points.add(new StatisticsPoint(currentBucketStart, bucket.checkedInUserIds.size(),
+					percentage(bucket.occupiedSeatMinutes, capacitySeatMinutes),
+					(int) bucket.reservationCount, (int) cumulativeReservationCount));
 		}
 		return new StatisticsResponse(startAt, endAt, points,
 				percentage(totalOccupiedSeatMinutes, totalCapacitySeatMinutes));
@@ -365,5 +365,13 @@ public class AdminService {
 			return new PolicyValue(policy.getId(), policy.getPeriodType(), policy.getStartDate(),
 					policy.getEndDate(), policy.getBookingDays(), policy.getMaxHours());
 		}
+	}
+
+	private static class StatisticsBucket {
+
+		private long reservationCount;
+		private long occupiedSeatMinutes;
+		private final Set<Long> checkedInUserIds = new HashSet<>();
+
 	}
 }
