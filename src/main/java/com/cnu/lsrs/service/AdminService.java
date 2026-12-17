@@ -28,11 +28,13 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.LocalDate;
 import java.time.LocalDateTime;
-import java.time.temporal.ChronoUnit;
 import java.util.ArrayList;
 import java.util.Comparator;
 import java.util.List;
 import java.util.Map;
+import java.util.LinkedHashMap;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -99,41 +101,60 @@ public class AdminService {
 		if (startAt == null || endAt == null || !startAt.isBefore(endAt)) {
 			throw BusinessException.badRequest("INVALID_STATISTICS_RANGE", "통계 시작 시각은 종료 시각보다 앞서야 합니다.");
 		}
+		if (!isThirtyMinuteAligned(startAt) || !isThirtyMinuteAligned(endAt)) {
+			throw BusinessException.badRequest("INVALID_STATISTICS_INTERVAL",
+					"통계 시작 및 종료 시각은 30분 단위여야 합니다.");
+		}
 
 		List<Seat> operableSeats = seatRepository.findAll().stream().filter(Seat::isAvailable).toList();
 		List<Reservation> reservations = reservationRepository
-				.findAllByStartAtLessThanAndEndAtGreaterThanAndCheckedInAtIsNotNull(endAt, startAt);
+				.findAllByStartAtLessThanAndEndAtGreaterThan(endAt, startAt);
+
+		Map<LocalDateTime, StatisticsBucket> buckets = new LinkedHashMap<>();
+		LocalDateTime bucketStart = startAt;
+		while (bucketStart.isBefore(endAt)) {
+			buckets.put(bucketStart, new StatisticsBucket());
+			bucketStart = bucketStart.plusMinutes(30);
+		}
+
+		for (Reservation reservation : reservations) {
+			for (Map.Entry<LocalDateTime, StatisticsBucket> entry : buckets.entrySet()) {
+				LocalDateTime intervalStart = entry.getKey();
+				LocalDateTime intervalEnd = intervalStart.plusMinutes(30).isAfter(endAt)
+						? endAt : intervalStart.plusMinutes(30);
+				if (reservation.getStartAt().isBefore(intervalEnd)
+						&& intervalStart.isBefore(reservation.getEndAt())) {
+					StatisticsBucket bucket = entry.getValue();
+					bucket.reservationCount++;
+
+					if (reservation.getCheckedInAt() != null) {
+						LocalDateTime usageStart = reservation.getCheckedInAt().isAfter(reservation.getStartAt())
+								? reservation.getCheckedInAt() : reservation.getStartAt();
+						bucket.occupiedSeatMinutes += overlapMinutes(
+								reservation, intervalStart, intervalEnd, usageStart);
+						bucket.checkedInUserIds.add(reservation.getUser().getId());
+					}
+				}
+			}
+		}
+
 		List<StatisticsPoint> points = new ArrayList<>();
 		long totalOccupiedSeatMinutes = 0;
 		long totalCapacitySeatMinutes = 0;
-		LocalDateTime bucketStart = startAt.truncatedTo(ChronoUnit.HOURS);
-		while (bucketStart.isBefore(endAt)) {
-			LocalDateTime currentBucketStart = bucketStart;
-			LocalDateTime intervalStart = currentBucketStart.isBefore(startAt) ? startAt : currentBucketStart;
-			LocalDateTime nextBucket = currentBucketStart.plusHours(1);
+		long cumulativeReservationCount = reservations.size();
+		for (Map.Entry<LocalDateTime, StatisticsBucket> entry : buckets.entrySet()) {
+			LocalDateTime currentBucketStart = entry.getKey();
+			LocalDateTime nextBucket = currentBucketStart.plusMinutes(30);
 			LocalDateTime intervalEnd = nextBucket.isAfter(endAt) ? endAt : nextBucket;
-			long bucketMinutes = Duration.between(intervalStart, intervalEnd).toMinutes();
-			List<Reservation> bucketReservations = reservations.stream()
-					.filter(reservation -> reservation.getCheckedInAt().isBefore(intervalEnd)
-							&& intervalStart.isBefore(reservation.getEndAt()))
-					.toList();
-
-			long occupiedSeatMinutes = bucketReservations.stream()
-					.mapToLong(reservation -> overlapMinutes(
-							reservation, intervalStart, intervalEnd,
-							reservation.getCheckedInAt().isAfter(reservation.getStartAt())
-									? reservation.getCheckedInAt() : reservation.getStartAt()))
-					.sum();
+			long bucketMinutes = Duration.between(currentBucketStart, intervalEnd).toMinutes();
+			StatisticsBucket bucket = entry.getValue();
 			long capacitySeatMinutes = (long) operableSeats.size() * bucketMinutes;
-			long userCount = bucketReservations.stream()
-					.map(reservation -> reservation.getUser().getId())
-					.distinct()
-					.count();
-			totalOccupiedSeatMinutes += occupiedSeatMinutes;
+
+			totalOccupiedSeatMinutes += bucket.occupiedSeatMinutes;
 			totalCapacitySeatMinutes += capacitySeatMinutes;
-			points.add(new StatisticsPoint(currentBucketStart, (int) userCount,
-					percentage(occupiedSeatMinutes, capacitySeatMinutes)));
-			bucketStart = nextBucket;
+			points.add(new StatisticsPoint(currentBucketStart, bucket.checkedInUserIds.size(),
+					percentage(bucket.occupiedSeatMinutes, capacitySeatMinutes),
+					(int) bucket.reservationCount, (int) cumulativeReservationCount));
 		}
 		return new StatisticsResponse(startAt, endAt, points,
 				percentage(totalOccupiedSeatMinutes, totalCapacitySeatMinutes));
@@ -258,9 +279,12 @@ public class AdminService {
 		return new UserRoleResponse(user.getId(), user.getStudentNo(), user.getRole());
 	}
 
-	private static long overlapMinutes(Reservation reservation, LocalDateTime startAt, LocalDateTime endAt) {
-		return overlapMinutes(reservation, startAt, endAt, reservation.getStartAt());
+	private static boolean isThirtyMinuteAligned(LocalDateTime dateTime) {
+		return dateTime.getMinute() % 30 == 0
+				&& dateTime.getSecond() == 0
+				&& dateTime.getNano() == 0;
 	}
+
 
 	private static long overlapMinutes(Reservation reservation, LocalDateTime startAt, LocalDateTime endAt,
 									   LocalDateTime usageStart) {
@@ -310,7 +334,8 @@ public class AdminService {
 									 List<StatisticsPoint> points, BigDecimal averageUtilizationRate) {
 	}
 
-	public record StatisticsPoint(LocalDateTime bucketStart, int userCount, BigDecimal utilizationRate) {
+	public record StatisticsPoint(LocalDateTime bucketStart, int userCount, BigDecimal utilizationRate,
+								  int reservationCount, int cumulativeReservationCount) {
 	}
 
 	public record ReservationHistory(Long reservationId, Long userId, String studentNo, String seatCode,
@@ -340,5 +365,13 @@ public class AdminService {
 			return new PolicyValue(policy.getId(), policy.getPeriodType(), policy.getStartDate(),
 					policy.getEndDate(), policy.getBookingDays(), policy.getMaxHours());
 		}
+	}
+
+	private static class StatisticsBucket {
+
+		private long reservationCount;
+		private long occupiedSeatMinutes;
+		private final Set<Long> checkedInUserIds = new HashSet<>();
+
 	}
 }

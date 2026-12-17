@@ -25,6 +25,7 @@ import java.time.LocalDate;
 import java.time.LocalDateTime;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 @SpringBootTest
 @ActiveProfiles("test")
@@ -97,7 +98,7 @@ class AdminServiceTest {
 	}
 
 	@Test
-	void 통계는_시간대별_좌석_이용_분과_가동률을_계산한다() {
+	void 통계는_30분단위로_좌석_이용_분과_가동률을_계산한다() {
 		LocalDateTime hour = LocalDateTime.now(clock).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
 		Reservation reservation = Reservation.create(student, seat, hour.plusMinutes(30),
 				hour.plusMinutes(90), "statistics-token", hour);
@@ -106,12 +107,26 @@ class AdminServiceTest {
 
 		AdminService.StatisticsResponse statistics = adminService.getStatistics(hour, hour.plusHours(2));
 
-		assertThat(statistics.points()).hasSize(2)
+		assertThat(statistics.points()).hasSize(4)
 				.extracting(AdminService.StatisticsPoint::userCount)
-				.containsExactly(1, 1);
+				.containsExactly(0, 1, 1, 0);
 		assertThat(statistics.points()).extracting(AdminService.StatisticsPoint::utilizationRate)
-				.containsExactly(new java.math.BigDecimal("50.0"), new java.math.BigDecimal("50.0"));
+				.containsExactly(new java.math.BigDecimal("0.0"), new java.math.BigDecimal("100.0"),
+						new java.math.BigDecimal("100.0"), new java.math.BigDecimal("0.0"));
 		assertThat(statistics.averageUtilizationRate()).isEqualByComparingTo("50.0");
+		assertThat(statistics.points()).extracting(AdminService.StatisticsPoint::reservationCount)
+				.containsExactly(0, 1, 1, 0);
+		assertThat(statistics.points()).extracting(AdminService.StatisticsPoint::cumulativeReservationCount)
+				.containsOnly(1);
+	}
+
+	@Test
+	void 통계는_30분단위가_아닌_시각을_거부한다() {
+		LocalDateTime hour = LocalDateTime.now(clock).truncatedTo(java.time.temporal.ChronoUnit.HOURS);
+
+		assertThatThrownBy(() -> adminService.getStatistics(hour.plusMinutes(10), hour.plusHours(1)))
+				.isInstanceOf(com.cnu.lsrs.common.exception.BusinessException.class)
+				.hasMessage("통계 시작 및 종료 시각은 30분 단위여야 합니다.");
 	}
 
 	@Test

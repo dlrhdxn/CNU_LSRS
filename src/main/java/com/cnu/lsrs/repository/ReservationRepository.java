@@ -43,6 +43,10 @@ public interface ReservationRepository extends JpaRepository<Reservation, Long> 
 	List<Reservation> findAllByStartAtLessThanAndEndAtGreaterThanAndCheckedInAtIsNotNull(
 			LocalDateTime endAt, LocalDateTime startAt);
 
+	@EntityGraph(attributePaths = {"seat", "user"})
+	List<Reservation> findAllByStartAtLessThanAndEndAtGreaterThan(
+			LocalDateTime endAt, LocalDateTime startAt);
+
 	// ---- B (US-03~05) ----
 	// 시간 겹침 조건은 Reservation.overlaps()와 같다: [startAt, endAt)와 [from, to)가 겹치면 start < to && from < end
 
@@ -57,7 +61,7 @@ public interface ReservationRepository extends JpaRepository<Reservation, Long> 
 	boolean existsSeatOverlap(@Param("seatId") Long seatId, @Param("from") LocalDateTime from,
 							  @Param("to") LocalDateTime to, @Param("statuses") Collection<ReservationStatus> statuses);
 
-	/** 해당 학생에게 [from, to)와 겹치는 statuses 상태의 예약이 있는지 (FR-R-11 본인 중복) */
+	/** 해당 학생���게 [from, to)와 겹치는 statuses 상태의 예약이 있는지 (FR-R-11 본인 중복) */
 	@Query("select count(r) > 0 from Reservation r where r.user.id = :userId and r.status in :statuses"
 			+ " and r.startAt < :to and r.endAt > :from")
 	boolean existsUserOverlap(@Param("userId") Long userId, @Param("from") LocalDateTime from,
